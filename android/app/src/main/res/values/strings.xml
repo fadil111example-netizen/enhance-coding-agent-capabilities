@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Nexus Agent</string>
+    <string name="notif_channel_name">Pekerjaan latar belakang</string>
+    <string name="notif_title">Nexus Agent sedang bekerja</string>
+    <string name="notif_text">Agen menyelesaikan tugas di latar belakang…</string>
+</resources>

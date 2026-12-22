@@ -1,0 +1,70 @@
+name: Build Android APK
+
+on:
+  push:
+    branches: [main, master]
+  workflow_dispatch:
+
+jobs:
+  build:
+    name: Build debug APK
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v3
+        with:
+          packages: 'platform-tools'
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.13'
+
+      - name: Build APK
+        working-directory: android
+        # shell: bash mengaktifkan pipefail, jadi build yang gagal tetap dianggap gagal
+        # walaupun outputnya disalin ke file lewat "tee".
+        shell: bash
+        run: gradle assembleDebug --stacktrace --console=plain --continue 2>&1 | tee build-log.txt
+
+      - name: Ringkas error
+        if: failure()
+        working-directory: android
+        shell: bash
+        run: |
+          touch build-log.txt
+          {
+            echo "=== ERROR KOTLIN (baris e:) ==="
+            grep -E '^e: ' build-log.txt || echo "(tidak ada)"
+            echo
+            echo "=== PENJELASAN GRADLE ==="
+            awk '/^\* What went wrong:/{f=1} /^\* (Try|Exception is):/{f=0} f' build-log.txt
+          } > error-ringkas.txt
+          cat error-ringkas.txt
+
+      - name: Upload log error
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: log-error
+          path: |
+            android/error-ringkas.txt
+            android/build-log.txt
+          if-no-files-found: warn
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: apk-debug
+          path: android/app/build/outputs/apk/debug/*.apk
+          if-no-files-found: error

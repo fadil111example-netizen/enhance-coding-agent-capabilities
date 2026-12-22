@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<paths xmlns:android="http://schemas.android.com/apk/res/android">
+    <cache-path name="kamera" path="kamera/" />
+    <files-path name="lampiran" path="attachments/" />
+    <files-path name="workspace" path="workspace/" />
+    <external-path name="external" path="." />
+</paths>
