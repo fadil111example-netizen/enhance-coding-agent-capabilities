@@ -23,7 +23,7 @@ Nexus Agent (Android)  ──HTTP /mcp──▶  Nexus Bridge (Debian)  ──st
 
 ```bash
 # di dalam Debian (sekali saja)
-curl -fsSL https://raw.githubusercontent.com/fadil111example-netizen/koding-agent/main/rea-bridge/install.sh | bash
+curl -fsSL https://github.com/fadil111example-netizen/enhance-coding-agent-capabilities/edit/main/rea-bridge/install.sh | bash
 
 ~/nexus-bridge/nexus-bridge.sh start      # jalankan di latar belakang
 ~/nexus-bridge/nexus-bridge.sh status
