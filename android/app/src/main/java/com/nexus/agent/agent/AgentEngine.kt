@@ -8,6 +8,7 @@ import com.nexus.agent.data.ChatMessage
 import com.nexus.agent.data.ChatSession
 import com.nexus.agent.data.DEFAULT_SESSION_TITLE
 import com.nexus.agent.data.MODE_PLAN
+import com.nexus.agent.data.TOOL_MODE_FULL
 import com.nexus.agent.data.Provider
 import com.nexus.agent.data.Store
 import com.nexus.agent.data.ToolCall
@@ -65,6 +66,9 @@ class AgentEngine(
     val approval = MutableStateFlow<ApprovalRequest?>(null)
     val running = MutableStateFlow<Set<String>>(emptySet())
     val phase = MutableStateFlow<AgentPhase?>(null)
+
+    /** Jumlah tool yang sedang dieksekusi (dipakai untuk menyalakan WakeLock/WifiLock di [com.nexus.agent.service.AgentService]). */
+    val toolActive = MutableStateFlow(0)
     var onReply: ((String) -> Unit)? = null
 
     private val jobs = ConcurrentHashMap<String, Job>()
@@ -209,7 +213,14 @@ class AgentEngine(
             skills.forEach { sb.append("\n## ").append(it.name).append('\n').append(it.instructions.trim()).append('\n') }
         }
         if (tools.any { it.key.startsWith("REA__") || it.source.equals("REA", true) }) {
-            sb.append("\n\nTool REA (Reverse Engineer Anything) tersedia. Gunakan hanya untuk software yang dimiliki/diizinkan, kutip bukti dari tool, dan sebutkan batas analisis.")
+            sb.append("\n\nTool REA (Reverse Engineer Anything) + Ghidra tersedia. Gunakan hanya untuk software yang dimiliki/diizinkan, kutip bukti dari tool, dan sebutkan batas analisis.")
+            if (data.settings.reBuiltinSkill) sb.append(ReaToolSets.RE_WORKFLOW_PROMPT)
+            if (data.settings.reaToolMode != TOOL_MODE_FULL) {
+                sb.append(
+                    "\n\nMode tool: COMPACT — hanya tool RE esensial yang dikirim (${tools.count { it.source.equals("REA", true) }} tool). " +
+                        "Bila benar-benar butuh tool REA lain (adb, frida, gdb, firmware, web, dll.), minta pengguna beralih ke mode Full di tab MCP.",
+                )
+            }
         }
         if (tools.any { it.key.contains("debian_") }) {
             sb.append(
@@ -229,6 +240,7 @@ class AgentEngine(
 
     private suspend fun runLoop(sessionId: String) {
         var step = 0
+        val failures = HashMap<String, Int>()
         while (true) {
             val data = store.state.value
             val session = data.sessions.firstOrNull { it.id == sessionId } ?: return
@@ -367,11 +379,32 @@ class AgentEngine(
 
             for (call in res.toolCalls) {
                 phase.value = AgentPhase(sessionId, "Menjalankan ${call.name}…", summarizeArgs(call.arguments), step, "tool")
-                val (output, isError) = runTool(sessionId, call, tools)
+                var (output, isError) = runTool(sessionId, call, tools)
+
+                // Penjaga loop: panggilan identik yang terus gagal tidak boleh diulang tanpa akhir.
+                val sig = call.name + "|" + call.arguments.hashCode()
+                if (isError) {
+                    val n = (failures[sig] ?: 0) + 1
+                    failures[sig] = n
+                    if (n >= 2) {
+                        output += "\n\n[PENJAGA LOOP] Panggilan identik ini sudah gagal $n kali. Jangan ulangi dengan argumen yang sama: " +
+                            "bersihkan sesi (close_binary bila ada), periksa status (health_check/binary_session), lalu ganti pendekatan atau laporkan ke pengguna."
+                    }
+                } else {
+                    failures.remove(sig)
+                }
                 addMessage(
                     sessionId,
                     ChatMessage(role = "tool", content = output, toolCallId = call.id, toolName = call.name, isError = isError),
                 )
+                if ((failures[sig] ?: 0) >= LOOP_ABORT_AFTER) {
+                    addNotice(
+                        sessionId,
+                        "Agen dihentikan otomatis: ${call.name} gagal $LOOP_ABORT_AFTER kali berturut-turut dengan argumen yang sama. " +
+                            "Periksa tab MCP (status Bridge/REA/Ghidra) lalu kirim pesan lagi untuk melanjutkan.",
+                    )
+                    return
+                }
             }
             phase.value = AgentPhase(sessionId, "Meninjau hasil tool…", "", step, "review")
         }
@@ -423,7 +456,29 @@ class AgentEngine(
         return text.take(max) + "\n\n… [keluaran dipotong $cut karakter. Persempit permintaan: pakai offset/limit, path lebih spesifik, atau grep.]"
     }
 
+    /** Hitung tool aktif agar service latar belakang menahan CPU/Wi-Fi selama tool (bisa 1–4 menit) berjalan. */
     private suspend fun runTool(sessionId: String, call: ToolCall, tools: List<AgentTool>): Pair<String, Boolean> {
+        toolActive.update { it + 1 }
+        try {
+            return runToolInner(sessionId, call, tools)
+        } finally {
+            toolActive.update { (it - 1).coerceAtLeast(0) }
+        }
+    }
+
+    /**
+     * Ubah kegagalan tool REA/Ghidra (timeout, koneksi putus, sesi nyangkut) menjadi pesan yang jelas untuk LLM,
+     * lengkap dengan langkah pemulihan (close_binary → health_check → open_binary ulang).
+     */
+    private fun failure(tool: AgentTool, tools: List<AgentTool>, msg: String): Pair<String, Boolean> {
+        if (tool.category != "mcp" || !tool.source.equals("REA", ignoreCase = true)) return msg to true
+        if (ReaToolSets.classify(msg) == ReaToolSets.Failure.OTHER) return msg to true
+        val close = tools.firstOrNull { it.key.endsWith("__close_binary") }?.key
+        val status = tools.firstOrNull { it.key.endsWith("__binary_session") }?.key
+        return ReaToolSets.recoveryHint(tool.title, msg, close, status) to true
+    }
+
+    private suspend fun runToolInner(sessionId: String, call: ToolCall, tools: List<AgentTool>): Pair<String, Boolean> {
         val tool = tools.firstOrNull { it.key == call.name } ?: return "Tool tidak dikenal: ${call.name}" to true
         val data = store.state.value
         val session = data.sessions.firstOrNull { it.id == sessionId }
@@ -459,19 +514,22 @@ class AgentEngine(
                     } catch (e2: CancellationException) {
                         throw e2
                     } catch (e2: Exception) {
-                        ("Error: " + (e2.message ?: e2.toString())) to true
+                        failure(tool, tools, "Error: " + (e2.message ?: e2.toString()))
                     }
                 }
             }
         } catch (e: ToolDenied) {
             (e.message ?: "Ditolak") to true
         } catch (e: TimeoutCancellationException) {
-            ("Tool tidak selesai dalam ${tool.timeoutMs / 1000} detik. Coba perintah yang lebih kecil, " +
-                "atau pecah pekerjaan menjadi beberapa langkah.") to true
+            failure(
+                tool, tools,
+                "Tool tidak selesai dalam ${tool.timeoutMs / 1000} detik. Coba perintah yang lebih kecil, " +
+                    "atau pecah pekerjaan menjadi beberapa langkah.",
+            )
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            ("Error: " + (e.message ?: e.toString())) to true
+            failure(tool, tools, "Error: " + (e.message ?: e.toString()))
         }
     }
 
@@ -535,4 +593,9 @@ class AgentEngine(
                     .map { if (it.streaming) it.copy(streaming = false) else it },
             )
         }
+
+    private companion object {
+        /** Setelah sekian kali gagal identik berturut-turut, putaran agen dihentikan agar tidak looping. */
+        const val LOOP_ABORT_AFTER = 4
+    }
 }

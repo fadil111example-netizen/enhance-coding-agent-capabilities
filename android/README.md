@@ -8,8 +8,12 @@ Aplikasi Android native — **Kotlin + Jetpack Compose + resource XML** — beru
 - **Permission**: dialog persetujuan, *Auto approve* on/off, **permission rules** (allow / ask / deny, wildcard).
 - **Background work** (foreground service + wake lock) & **Voice** (speech-to-text + text-to-speech).
 - **Reasoning effort**: Auto / Low / Medium / High.
-- **MCP server**: nama, URL, header opsional (Streamable HTTP, `tools/list`, `tools/call`).
-- **REA** (https://github.com/morluto/rea): panduan, *Install & siapkan REA*, cek kesiapan bertahap.
+- **MCP server**: nama, URL, header opsional (Streamable HTTP, `tools/list`, `tools/call`). Timeout tool **≥ 5 menit** (bisa diatur di Pengaturan),
+  pembatalan nyata (`Call.cancel` + `notifications/cancelled`), SSE ping dari bridge menjaga koneksi tetap hidup.
+- **REA + Ghidra** (https://github.com/morluto/rea): panduan, *Install & siapkan REA*, cek kesiapan bertahap, **indikator hijau/kuning/merah
+  Bridge · REA · Ghidra** (dari `/doctor`), **Tool Mode Compact / Full** (±68 vs 288 tool), skill bawaan APK → `.so` → Ghidra → `close_binary`.
+- **Ketahanan tool lama**: WakeLock + WifiLock saat tool berjalan, pemulihan error otomatis (pesan jelas ke LLM agar memanggil `close_binary` /
+  `health_check` / `open_binary`), penjaga loop untuk panggilan identik yang terus gagal.
 - **Skill**: tambah manual, katalog, impor `SKILL.md` dari URL.
 - **Tema**: 6 palet warna, Sistem / Terang / Gelap / AMOLED.
 - **Tool bawaan**: kalkulator, tanggal, info perangkat, HTTP GET, shell, dan tool file lengkap (tree, baca, tulis, edit, grep, glob, salin, pindah, hapus), analisis/diagnosis/audit proyek.
@@ -41,8 +45,9 @@ yang meneruskan REA asli + tool `debian_*` yang bekerja di Debian. Lihat `rea-br
 
 ```bash
 # di dalam Debian proot
-curl -fsSL https://raw.githubusercontent.com/fadil111example-netizen/koding-agent/main/rea-bridge/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/fadil111example-netizen/enhance-coding-agent-capabilities/main/rea-bridge/install.sh | bash
 ~/nexus-bridge/nexus-bridge.sh start
+~/nexus-bridge/nexus-bridge.sh doctor      # cek Node · REA · Java · Ghidra · decompiler native
 ```
 
 Di aplikasi: tab **MCP → REA** → endpoint `http://127.0.0.1:8000/mcp` → **Install & siapkan REA**.

@@ -19,6 +19,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
@@ -47,6 +48,7 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -62,10 +64,14 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.nexus.agent.agent.ReaToolSets
 import com.nexus.agent.data.McpServer
+import com.nexus.agent.data.TOOL_MODE_COMPACT
+import com.nexus.agent.data.TOOL_MODE_FULL
+import com.nexus.agent.net.BridgeDoctor
 
 private const val REA_INSTALL_CMD =
-    "curl -fsSL https://raw.githubusercontent.com/fadil111example-netizen/koding-agent/main/rea-bridge/install.sh | bash"
+    "curl -fsSL https://raw.githubusercontent.com/fadil111example-netizen/enhance-coding-agent-capabilities/main/rea-bridge/install.sh | bash"
 
 private const val REA_START_CMD = "~/nexus-bridge/nexus-bridge.sh start"
 
@@ -333,6 +339,7 @@ private fun ReaCard(vm: AppViewModel) {
     var endpoint by remember(data.reaEndpoint) { mutableStateOf(data.reaEndpoint) }
     var headers by remember(data.reaHeaders) { mutableStateOf(data.reaHeaders) }
     var guideOpen by remember { mutableStateOf(!ready) }
+    LaunchedEffect(rea?.id) { if (rea != null) vm.checkDoctor() }
 
     NxCard(Modifier.animateContentSize()) {
         Column {
@@ -382,7 +389,7 @@ private fun ReaCard(vm: AppViewModel) {
                     Icon(if (guideOpen) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore, null)
                 }
                 if (guideOpen) {
-                    GuideStep(1, "Pasang Nexus Bridge di Debian (disarankan)", "Bridge menjalankan REA asli + tool debian_* (exec, baca/tulis file, grep, hexdump) di dalam Debian. Ringan: REA baru dijalankan saat dipakai dan dimatikan otomatis saat idle. CORS aktif.")
+                    GuideStep(1, "Pasang Nexus Bridge + Ghidra di Debian (disarankan)", "Installer memasang Node 22, JDK, REA, Ghidra (compile decompiler native ARM64), dan Nexus Bridge. Pertama kali bisa 10–30 menit. Bridge menjalankan REA asli + tool debian_* dan mengirim ping tiap 15 dtk agar analisis lama tidak timeout.")
                     CopyableCommand("Di dalam Debian (sekali saja)", REA_INSTALL_CMD)
                     GuideStep(2, "Jalankan bridge", "Di Debian proot. Gunakan 'termux-wake-lock' di Termux agar tidak dimatikan Android. Agar /sdcard terlihat dari Debian: login dengan proot-distro login debian --bind /sdcard:/sdcard")
                     CopyableCommand("Start bridge", REA_START_CMD)
@@ -441,7 +448,15 @@ private fun ReaCard(vm: AppViewModel) {
                     }
                 }
 
+                ReaHealthPanel(vm, endpoint, headers)
+
                 if (ready && rea != null) {
+                    ReaToolModePanel(
+                        mode = data.settings.reaToolMode,
+                        total = rea.tools.size,
+                        essential = rea.tools.count { ReaToolSets.isEssential(it.name) },
+                        onMode = { vm.setReaToolMode(it) },
+                    )
                     Text("Tool REA tersedia", style = MaterialTheme.typography.labelMedium, color = cs.onSurfaceVariant)
                     FlowChips(rea.tools.map { it.name }.take(30), onClick = {})
                     SwitchRowCompact("Aktifkan REA untuk agen", rea.enabled) { vm.toggleMcp(rea.id, it) }
@@ -488,5 +503,131 @@ private fun SwitchRowCompact(title: String, checked: Boolean, onChange: (Boolean
     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
         Text(title, Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
         Switch(checked = checked, onCheckedChange = onChange)
+    }
+}
+
+
+// ---------------------------------------------------------------------- status sistem & mode tool
+
+private val OkGreen = Color(0xFF22C55E)
+private val WarnAmber = Color(0xFFF59E0B)
+
+@Composable
+private fun statusColor(status: String?): Color = when (status) {
+    "ok" -> OkGreen
+    "warn" -> WarnAmber
+    "error" -> MaterialTheme.colorScheme.error
+    else -> MaterialTheme.colorScheme.outline
+}
+
+/** Status terburuk dari beberapa pemeriksaan: error > warn > ok. null bila tidak ada data. */
+private fun worst(d: BridgeDoctor?, vararg ids: String): String? {
+    val list = ids.mapNotNull { d?.check(it)?.status }
+    return when {
+        list.isEmpty() -> null
+        list.any { it == "error" } -> "error"
+        list.any { it == "warn" } -> "warn"
+        else -> "ok"
+    }
+}
+
+@Composable
+private fun HealthPill(label: String, status: String?, modifier: Modifier = Modifier) {
+    Row(
+        modifier
+            .clip(RoundedCornerShape(12.dp))
+            .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f))
+            .padding(horizontal = 10.dp, vertical = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Box(Modifier.size(10.dp).clip(CircleShape).background(statusColor(status)))
+        Spacer(Modifier.width(8.dp))
+        Text(label, style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.SemiBold, maxLines = 1)
+    }
+}
+
+/** Indikator hijau/kuning/merah untuk Bridge, REA, dan Ghidra (+ Java & decompiler native) dari `/doctor`. */
+@Composable
+private fun ReaHealthPanel(vm: AppViewModel, endpoint: String, headers: String) {
+    val st by vm.doctor.collectAsState()
+    val cs = MaterialTheme.colorScheme
+    val d = st.doctor
+    val bridge = if (d != null) "ok" else if (st.error.isNotBlank()) "error" else null
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text("Status sistem", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
+            if (st.loading) {
+                CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
+            } else {
+                TextButton(onClick = { vm.checkDoctor(endpoint, headers) }) {
+                    Icon(Icons.Rounded.Refresh, null, Modifier.size(18.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("Periksa")
+                }
+            }
+        }
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            HealthPill("Bridge", bridge, Modifier.weight(1f))
+            HealthPill("REA", worst(d, "node", "rea", "jadx"), Modifier.weight(1f))
+            HealthPill("Ghidra", worst(d, "java", "ghidra", "decompiler"), Modifier.weight(1f))
+        }
+        if (st.error.isNotBlank()) {
+            Text(
+                "Bridge tidak terjangkau: ${st.error}",
+                style = MaterialTheme.typography.bodySmall,
+                color = cs.error,
+            )
+        }
+        if (d != null) {
+            d.checks.filter { it.id != "bridge" }.forEach { c ->
+                Row(verticalAlignment = Alignment.Top) {
+                    Box(Modifier.padding(top = 5.dp).size(8.dp).clip(CircleShape).background(statusColor(c.status)))
+                    Spacer(Modifier.width(8.dp))
+                    Column {
+                        Text(c.label, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
+                        if (c.detail.isNotBlank()) {
+                            Text(
+                                c.detail,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = if (c.status == "error") cs.error else cs.onSurfaceVariant,
+                            )
+                        }
+                    }
+                }
+            }
+            if (d.fix.isNotEmpty() && worst(d, "node", "rea", "java", "ghidra", "decompiler") != "ok") {
+                Text("Cara memperbaiki", style = MaterialTheme.typography.labelMedium, color = cs.onSurfaceVariant)
+                d.fix.take(6).forEach { f ->
+                    Text(
+                        "→ $f",
+                        style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
+                        color = cs.onSurfaceVariant,
+                    )
+                }
+            }
+        }
+    }
+}
+
+/** Pilihan Tool Mode: Compact (tool RE esensial) vs Full (semua tool REA/Ghidra). */
+@Composable
+private fun ReaToolModePanel(mode: String, total: Int, essential: Int, onMode: (String) -> Unit) {
+    val cs = MaterialTheme.colorScheme
+    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        Text("Mode tool untuk agen", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
+        ChipRow(
+            listOf(TOOL_MODE_COMPACT to "Compact · RE esensial", TOOL_MODE_FULL to "Full · semua tool"),
+            if (mode == TOOL_MODE_FULL) TOOL_MODE_FULL else TOOL_MODE_COMPACT,
+        ) { onMode(it) }
+        Text(
+            if (mode == TOOL_MODE_FULL) {
+                "Semua $total tool dikirim ke model. Lengkap, tetapi memakan banyak token dan bisa membingungkan model."
+            } else {
+                "Hanya $essential dari $total tool dikirim: buka binary/APK, daftar fungsi & simbol, dekompilasi Ghidra, disassembly, " +
+                    "string & xref, manifest/DEX. Lebih cepat, akurat, dan hemat token."
+            },
+            style = MaterialTheme.typography.bodySmall,
+            color = cs.onSurfaceVariant,
+        )
     }
 }

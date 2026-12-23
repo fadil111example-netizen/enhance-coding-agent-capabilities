@@ -70,6 +70,10 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LifecycleEventEffect
 import com.nexus.agent.agent.ToolRegistry
 import com.nexus.agent.data.CustomCommand
+import com.nexus.agent.data.DEFAULT_MCP_TIMEOUT_SEC
+import com.nexus.agent.data.MIN_MCP_TIMEOUT_SEC
+import com.nexus.agent.data.TOOL_MODE_COMPACT
+import com.nexus.agent.data.TOOL_MODE_FULL
 import com.nexus.agent.data.FileAccess
 import com.nexus.agent.data.MODE_BUILD
 import com.nexus.agent.data.MODE_PLAN
@@ -208,6 +212,52 @@ fun SettingsScreen(vm: AppViewModel, pad: PaddingValues) {
                             s.mcpRelevance.toString(),
                         ) { v -> vm.settings { it.copy(mcpRelevance = v.toIntOrNull() ?: 24) } }
                     }
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                    Column(Modifier.padding(horizontal = 16.dp, vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            IconBadge(Icons.Rounded.Tune)
+                            Spacer(Modifier.width(14.dp))
+                            Column {
+                                Text("Batas waktu tool MCP", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+                                Text(
+                                    "Connect/read/write untuk satu panggilan tool REA/Ghidra. Dekompilasi APK & .so bisa 1–4 menit, " +
+                                        "jadi minimal 5 menit. Bridge mengirim ping tiap 15 dtk selama tool berjalan.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                        }
+                        ChipRow(
+                            listOf("300" to "5 mnt", "600" to "10 mnt", "900" to "15 mnt", "1800" to "30 mnt", "3600" to "60 mnt"),
+                            s.mcpTimeoutSec.toString(),
+                        ) { v -> vm.settings { it.copy(mcpTimeoutSec = (v.toIntOrNull() ?: DEFAULT_MCP_TIMEOUT_SEC).coerceAtLeast(MIN_MCP_TIMEOUT_SEC)) } }
+                    }
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                    Column(Modifier.padding(horizontal = 16.dp, vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            IconBadge(Icons.Rounded.Tune)
+                            Spacer(Modifier.width(14.dp))
+                            Column {
+                                Text("Mode tool REA / Ghidra", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+                                Text(
+                                    "Compact = hanya tool Reverse Engineering esensial (hemat token, lebih akurat). " +
+                                        "Full = seluruh 280+ tool REA.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                        }
+                        ChipRow(
+                            listOf(TOOL_MODE_COMPACT to "Compact", TOOL_MODE_FULL to "Full"),
+                            if (s.reaToolMode == TOOL_MODE_FULL) TOOL_MODE_FULL else TOOL_MODE_COMPACT,
+                        ) { v -> vm.setReaToolMode(v) }
+                    }
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                    SwitchRow(
+                        "Panduan Reverse Engineering bawaan",
+                        "Sisipkan alur kerja APK → .so → Ghidra → close_binary ke system prompt saat tool REA tersedia.",
+                        s.reBuiltinSkill, Icons.Rounded.Psychology,
+                    ) { v -> vm.settings { it.copy(reBuiltinSkill = v) } }
                 }
             }
         }
@@ -387,6 +437,12 @@ fun SettingsScreen(vm: AppViewModel, pad: PaddingValues) {
                         "Agen tetap bekerja saat aplikasi ditutup/di latar belakang (foreground service + notifikasi).",
                         s.backgroundWork, Icons.Rounded.Sync,
                     ) { v -> vm.settings { it.copy(backgroundWork = v) } }
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                    SwitchRow(
+                        "Tahan CPU & Wi-Fi saat tool berjalan",
+                        "WakeLock + WifiLock ringan selama tool (mis. dekompilasi Ghidra) berjalan agar koneksi localhost ke Termux tidak diputus Android.",
+                        s.keepAwakeOnTools, Icons.Rounded.Sync,
+                    ) { v -> vm.settings { it.copy(keepAwakeOnTools = v) } }
                     HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                     SwitchRow(
                         "Voice input",

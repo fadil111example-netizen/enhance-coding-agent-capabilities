@@ -6,11 +6,14 @@ import com.nexus.agent.data.AppData
 import com.nexus.agent.data.AppJson
 import com.nexus.agent.data.ChatSession
 import com.nexus.agent.data.MODE_PLAN
+import com.nexus.agent.data.MIN_MCP_TIMEOUT_SEC
 import com.nexus.agent.data.McpServer
+import com.nexus.agent.data.TOOL_MODE_FULL
 import com.nexus.agent.data.newId
 import com.nexus.agent.net.Http
 import com.nexus.agent.net.McpClient
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.runInterruptible
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
@@ -87,7 +90,8 @@ object ToolRegistry {
      * Bangun daftar tool untuk satu sesi.
      *
      * - Tool bawaan selalu dikirim (tool tulis disembunyikan di mode Plan).
-     * - REA asli dikirim utuh, semua tool.
+     * - REA (+ Ghidra): mode `full` = semua tool, mode `compact` = hanya tool RE esensial ([ReaToolSets.ESSENTIAL])
+     *   agar konteks LLM tidak penuh oleh 280+ tool.
      * - MCP lain: semua bila [McpServer.toolPolicy] = "all", hanya pilihan pengguna bila
      *   "selected", dan bila kosong dipilih otomatis berdasarkan relevansi dengan [query].
      */
@@ -111,7 +115,11 @@ object ToolRegistry {
         val servers = data.mcpServers.filter { it.enabled && it.tools.isNotEmpty() }
         for (server in servers) {
             val chosen = if (server.isRea) {
-                server.tools
+                if (data.settings.reaToolMode == TOOL_MODE_FULL) {
+                    server.tools
+                } else {
+                    server.tools.filter { ReaToolSets.isEssential(it.name) }.ifEmpty { server.tools }
+                }
             } else {
                 when (server.toolPolicy) {
                     "all" -> server.tools
@@ -126,7 +134,10 @@ object ToolRegistry {
                 used += key
                 val parsed = runCatching { AppJson.parseToJsonElement(t.schema).jsonObject }.getOrNull()
                 val schema = if (parsed == null || parsed.isEmpty()) objSchema(emptyMap()) else parsed
-                list += mcpTool(key, server, t.name, t.description, schema, t.readOnly)
+                val readOnly = t.readOnly || (server.isRea && ReaToolSets.isReadOnly(t.name))
+                // Batas waktu engine = batas MCP + 60 dtk, supaya klien MCP yang membatalkan lebih dulu dengan rapi.
+                val timeoutMs = data.settings.mcpTimeoutSec.coerceAtLeast(MIN_MCP_TIMEOUT_SEC) * 1000L + 60_000L
+                list += mcpTool(key, server, t.name, t.description, schema, readOnly, timeoutMs)
             }
         }
         return list
@@ -161,7 +172,15 @@ object ToolRegistry {
             .take(24)
     }
 
-    private fun mcpTool(key: String, server: McpServer, name: String, desc: String, schema: JsonObject, readOnly: Boolean) =
+    private fun mcpTool(
+        key: String,
+        server: McpServer,
+        name: String,
+        desc: String,
+        schema: JsonObject,
+        readOnly: Boolean,
+        timeoutMs: Long,
+    ) =
         AgentTool(
             key = key,
             title = name,
@@ -170,7 +189,7 @@ object ToolRegistry {
             source = server.name,
             readOnly = readOnly,
             category = "mcp",
-            timeoutMs = 900_000,
+            timeoutMs = timeoutMs,
             exec = { args -> McpClient.callTool(server, name, args) },
         )
 
@@ -232,7 +251,8 @@ object ToolRegistry {
             ), "builtin", false, "shell", 650_000,
         ) { args ->
             val dir = fs.ensureRoot()
-            val res = withContext(Dispatchers.IO) {
+            // runInterruptible: tombol Stop / timeout benar-benar menghentikan proses (thread di-interrupt → ShellRunner mematikan proses).
+            val res = runInterruptible(Dispatchers.IO) {
                 ShellRunner.run(args.string("command"), dir, args.int("timeout", 90).coerceIn(5, 600).toLong())
             }
             val status = if (res.timedOut) "dihentikan (melewati batas waktu)" else "kode keluar ${res.code}"

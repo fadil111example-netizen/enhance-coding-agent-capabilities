@@ -3,14 +3,17 @@ package com.nexus.agent
 import android.app.Application
 import com.nexus.agent.agent.AgentEngine
 import com.nexus.agent.data.Store
+import com.nexus.agent.net.McpClient
 import com.nexus.agent.service.AgentService
 import com.nexus.agent.voice.Speaker
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.transformLatest
 import kotlinx.coroutines.launch
 import java.io.File
 
@@ -42,12 +45,34 @@ object Graph {
         engine.onReply = { text ->
             if (store.state.value.settings.voiceReply) speaker.speak(text)
         }
-        // Jalankan foreground service selama agen bekerja dan "Background work" aktif.
+
+        // Batas waktu tool MCP (>= 5 menit) selalu sinkron dengan Pengaturan.
+        McpClient.configure(store.state.value.settings.mcpTimeoutSec)
+        scope.launch {
+            store.state.map { it.settings.mcpTimeoutSec }.distinctUntilChanged().collect { McpClient.configure(it) }
+        }
+
+        // Foreground service (WakeLock + WifiLock) menyala saat agen bekerja DAN salah satu benar:
+        //  - "Background work" aktif, atau
+        //  - sebuah tool sedang berjalan & "Tahan CPU/Wi-Fi saat tool berjalan" aktif (default).
+        // Service dipertahankan 15 dtk setelah tool terakhir selesai agar tidak hidup-mati di antara tool.
         scope.launch {
             combine(
                 engine.running,
-                store.state.map { it.settings.backgroundWork }.distinctUntilChanged(),
-            ) { running, bg -> running.isNotEmpty() && bg }
+                engine.toolActive,
+                store.state.map { Pair(it.settings.backgroundWork, it.settings.keepAwakeOnTools) }.distinctUntilChanged(),
+            ) { running, tools, flags ->
+                running.isNotEmpty() && (flags.first || (flags.second && tools > 0))
+            }
+                .distinctUntilChanged()
+                .transformLatest { on ->
+                    if (on) {
+                        emit(true)
+                    } else {
+                        delay(15_000)
+                        emit(false)
+                    }
+                }
                 .distinctUntilChanged()
                 .collect { on ->
                     if (on) AgentService.start(application) else AgentService.stop(application)

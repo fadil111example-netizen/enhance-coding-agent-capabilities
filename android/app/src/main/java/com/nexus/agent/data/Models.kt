@@ -119,7 +119,23 @@ data class AppSettings(
     val mcpRelevance: Int = 24,
     /** Mode default untuk sesi baru. */
     val defaultMode: String = MODE_BUILD,
+    /**
+     * Batas waktu (detik) satu panggilan tool MCP (connect/read/write). Minimum 300 (5 menit) karena dekompilasi
+     * APK / .so lewat REA + Ghidra bisa memakan 1–4 menit.
+     */
+    val mcpTimeoutSec: Int = DEFAULT_MCP_TIMEOUT_SEC,
+    /** compact = hanya tool RE esensial (cepat, hemat token) | full = seluruh tool REA/Ghidra. */
+    val reaToolMode: String = TOOL_MODE_COMPACT,
+    /** Sisipkan panduan alur kerja Reverse Engineering (APK/.so + Ghidra) otomatis bila tool REA tersedia. */
+    val reBuiltinSkill: Boolean = true,
+    /** Tahan CPU & Wi-Fi (WakeLock/WifiLock) selama tool berjalan agar koneksi ke Termux tidak diputus Android. */
+    val keepAwakeOnTools: Boolean = true,
 )
+
+const val DEFAULT_MCP_TIMEOUT_SEC = 600
+const val MIN_MCP_TIMEOUT_SEC = 300
+const val TOOL_MODE_COMPACT = "compact"
+const val TOOL_MODE_FULL = "full"
 
 @Serializable
 data class McpTool(
@@ -262,6 +278,20 @@ val SkillCatalog = listOf(
         "Jika tool REA tersedia (prefiks REA__): mulai dari target & pertanyaan yang spesifik, pilih tool secukupnya, " +
             "kutip bukti (fungsi, modul, request jaringan) yang dikembalikan tool, sebut batas analisis dan hal yang belum diketahui. " +
             "Hanya analisis software milik sendiri atau yang diizinkan secara hukum.",
+    ),
+    SkillTemplate(
+        "Ghidra APK & .so Reverse Engineering",
+        "Alur kerja baku membedah APK dan library native (.so) memakai REA + Ghidra.",
+        "Alur wajib saat membedah APK / .so (hanya software milik sendiri atau yang diizinkan):\n" +
+            "1) Panggil binary_session / debian_info untuk memastikan Ghidra & Java siap. Bila ragu panggil health_check.\n" +
+            "2) APK: open_binary(APK) → inspect_android_package (manifest, komponen, izin, DEX) → search_android_classes / " +
+            "inspect_android_class / inspect_android_method → inspect_android_jni_bindings untuk menemukan fungsi native.\n" +
+            "3) Ekstrak lib/arm64-v8a/*.so (extract_artifact atau debian_exec: unzip -o app.apk 'lib/arm64-v8a/*' -d /tmp/apk) lalu open_binary(path .so).\n" +
+            "4) Native (Ghidra): binary_overview → list_procedures / list_names / list_strings / search_strings → " +
+            "procedure_info + procedure_pseudo_code (dekompilasi ke C) → procedure_assembly (ARM64) → xrefs / procedure_callers / " +
+            "procedure_callees → analyze_function. Mulai dari JNI_OnLoad dan fungsi Java_*.\n" +
+            "5) Kutip bukti (alamat, nama fungsi, string) dan sebut batas analisis.\n" +
+            "6) SELALU panggil close_binary setelah selesai atau bila sesi nyangkut, supaya RAM HP lega. Satu binary per waktu.",
     ),
     SkillTemplate(
         "Penerjemah Pro",

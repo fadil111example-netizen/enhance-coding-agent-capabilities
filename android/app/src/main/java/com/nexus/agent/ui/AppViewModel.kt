@@ -19,6 +19,7 @@ import com.nexus.agent.data.PermissionRule
 import com.nexus.agent.data.Provider
 import com.nexus.agent.data.Skill
 import com.nexus.agent.data.newId
+import com.nexus.agent.net.BridgeDoctor
 import com.nexus.agent.net.Http
 import com.nexus.agent.net.McpClient
 import kotlinx.coroutines.Dispatchers
@@ -37,6 +38,13 @@ data class ReaStep(val label: String, val status: String = "pending", val detail
 /** Hasil "Tes koneksi" MCP untuk ditampilkan di kartu server. */
 data class McpTestResult(val ok: Boolean, val latencyMs: Long, val tools: Int, val message: String)
 
+/** Status kesehatan Nexus Bridge + REA + Java + Ghidra untuk kartu REA di tab MCP. */
+data class DoctorState(
+    val loading: Boolean = false,
+    val doctor: BridgeDoctor? = null,
+    val error: String = "",
+)
+
 class AppViewModel : ViewModel() {
     private val store = Graph.store
     private val engine = Graph.engine
@@ -48,6 +56,9 @@ class AppViewModel : ViewModel() {
 
     val reaSteps = MutableStateFlow<List<ReaStep>>(emptyList())
     val reaBusy = MutableStateFlow(false)
+
+    /** Hasil `/doctor` bridge (indikator hijau/merah Bridge · REA · Ghidra). */
+    val doctor = MutableStateFlow(DoctorState())
 
     /** Hasil tes MCP per id server. */
     val mcpTests = MutableStateFlow<Map<String, McpTestResult>>(emptyMap())
@@ -409,10 +420,36 @@ class AppViewModel : ViewModel() {
                 mark(3, "ok", "${tools.size} tool ditemukan")
                 mark(4, "ok", "Aktifkan skill \"REA Reverse Engineering\" di tab Skill untuk panduan agen.")
                 toast("REA siap: ${tools.size} tool")
+                checkDoctor(url, headers)
             } finally {
                 reaBusy.value = false
             }
         }
+    }
+
+    /** Periksa Bridge, Node, REA, Java, Ghidra, dan decompiler native lewat endpoint `/doctor`. */
+    fun checkDoctor(endpoint: String? = null, headers: String? = null) {
+        if (doctor.value.loading) return
+        val d = data.value
+        val existing = d.mcpServers.firstOrNull { it.isRea }
+        val server = (existing ?: McpServer(id = "rea-doctor", name = "REA", isRea = true))
+            .copy(url = (endpoint ?: existing?.url ?: d.reaEndpoint).trim(), headers = headers ?: existing?.headers ?: d.reaHeaders)
+        viewModelScope.launch {
+            doctor.value = DoctorState(loading = true, doctor = doctor.value.doctor)
+            doctor.value = try {
+                DoctorState(doctor = McpClient.fetchDoctor(server))
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                DoctorState(error = e.message ?: e.toString())
+            }
+        }
+    }
+
+    /** compact = tool RE esensial saja, full = seluruh tool REA/Ghidra. */
+    fun setReaToolMode(mode: String) {
+        settings { it.copy(reaToolMode = mode) }
+        toast(if (mode == com.nexus.agent.data.TOOL_MODE_FULL) "Mode tool: Full (semua tool REA)" else "Mode tool: Compact (tool RE esensial)")
     }
 
     fun removeRea() {

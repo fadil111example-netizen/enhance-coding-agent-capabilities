@@ -9,9 +9,14 @@
  *      cek penyimpanan (/sdcard) — semuanya benar-benar mengakses filesystem Debian.
  *   3. CORS aktif, health endpoint, token opsional, sesi dengan timeout, shutdown yang rapi.
  *
+ *   4. v2.1: heartbeat SSE (ping tiap 15 dtk) selama tool REA/Ghidra berjalan, pembatalan (notifications/cancelled),
+ *      lingkungan Java/Ghidra diteruskan ke REA, endpoint /doctor + tool health_check, Tool Mode compact/full.
+ *
  * Pakai:  node nexus-bridge.mjs            (default 127.0.0.1:8000, endpoint /mcp)
  * Env:    PORT, HOST, BRIDGE_TOKEN, REA_CMD ("rea mcp"), REA_IDLE_MS, REA_TIMEOUT_MS,
- *         CORS_ORIGIN ("*"), SESSION_TIMEOUT_MS, BRIDGE_ROOT (folder kerja default), MCP_PATH
+ *         CORS_ORIGIN ("*"), SESSION_TIMEOUT_MS, BRIDGE_ROOT (folder kerja default), MCP_PATH,
+ *         HEARTBEAT_MS (15000), REA_TOOL_MODE (full|compact), GHIDRA_INSTALL_DIR, JAVA_HOME,
+ *         REA_GHIDRA_STARTUP_TIMEOUT_MS (300000), REA_JADX_MCP_JAR
  * Flag:   --port 8000 --host 127.0.0.1 --token XXX --rea-cmd "rea mcp" --no-rea
  */
 import http from 'node:http';
@@ -39,14 +44,16 @@ const CFG = {
   reaCmd: flag('rea-cmd', process.env.REA_CMD || 'rea mcp'),
   reaEnabled: !has('no-rea') && process.env.NO_REA !== '1',
   reaIdleMs: Number(process.env.REA_IDLE_MS ?? 10 * 60_000),
-  reaTimeoutMs: Number(process.env.REA_TIMEOUT_MS ?? 15 * 60_000),
+  reaTimeoutMs: Number(process.env.REA_TIMEOUT_MS ?? 30 * 60_000),
+  heartbeatMs: Math.max(Number(process.env.HEARTBEAT_MS ?? 15_000) || 15_000, 1_000),
+  toolMode: String(flag('tool-mode', process.env.REA_TOOL_MODE || 'full')).toLowerCase() === 'compact' ? 'compact' : 'full',
   cors: process.env.CORS_ORIGIN ?? '*',
   sessionTimeoutMs: Number(process.env.SESSION_TIMEOUT_MS ?? 30 * 60_000),
   root: process.env.BRIDGE_ROOT || process.cwd(),
   maxBody: 8 * 1024 * 1024,
   maxOut: 200_000,
 };
-const VERSION = '2.0.0';
+const VERSION = '2.1.0';
 const PROTOCOL = '2025-03-26';
 const START = Date.now();
 
@@ -159,13 +166,88 @@ function looksBinary(buf) {
   return false;
 }
 
+// ------------------------------------------------------------------ lingkungan Java / Ghidra / REA
+const HOST_ARCH = os.arch();
+const GHIDRA_PLATFORM = HOST_ARCH === 'arm64' ? 'linux_arm_64' : 'linux_x86_64';
+const ELF_MACHINE = HOST_ARCH === 'arm64' ? 0xb7 : 0x3e; // EM_AARCH64 / EM_X86_64
+const JADX_JAR_NAME = 'jadx-headless-mcp-0.8.0-all.jar';
+
+function readProps(file) {
+  const out = {};
+  try {
+    for (const line of fs.readFileSync(file, 'utf8').split('\n')) {
+      const m = line.match(/^\s*([\w.]+)\s*=\s*(.*?)\s*$/);
+      if (m) out[m[1]] = m[2];
+    }
+  } catch { /* tidak ada */ }
+  return out;
+}
+
+function subdirs(dir) {
+  try { return fs.readdirSync(dir, { withFileTypes: true }).filter((e) => e.isDirectory() || e.isSymbolicLink()).map((e) => path.join(dir, e.name)); } catch { return []; }
+}
+
+function findGhidraDir(env) {
+  const cands = [env.GHIDRA_INSTALL_DIR, '/opt/tools/ghidra', ...subdirs('/opt/tools').filter((d) => /ghidra/i.test(path.basename(d)))].filter(Boolean);
+  for (const c of cands) if (exists(path.join(c, 'Ghidra', 'application.properties'))) return c;
+  return null;
+}
+
+/** Perkiraan versi mayor JDK dari nama folder (tanpa menjalankan java; pengecekan sungguhan ada di /doctor). */
+function guessJavaMajor(home) {
+  const b = path.basename(home);
+  const m = b.match(/(?:java|jdk|openjdk|temurin)[-_]?(\d{1,2})(?!\d)/i) || b.match(/(\d{2})/);
+  return m ? Number(m[1]) : 0;
+}
+
+function javaHomes(env) {
+  const list = [];
+  const add = (h) => { if (h && exists(path.join(h, 'bin', 'java')) && !list.includes(h)) list.push(h); };
+  add(env.JAVA_HOME);
+  for (const d of subdirs('/opt/tools')) if (/jdk|java|temurin/i.test(path.basename(d))) add(d);
+  for (const d of subdirs('/usr/lib/jvm')) add(d);
+  return list;
+}
+
+/** Pilih JAVA_HOME: yang sudah diset bila cukup baru; bila tidak, JDK terbaru yang memenuhi kebutuhan Ghidra. */
+function pickJavaHome(env, minMajor) {
+  const homes = javaHomes(env);
+  if (!homes.length) return env.JAVA_HOME || '';
+  if (env.JAVA_HOME && homes[0] === env.JAVA_HOME && guessJavaMajor(env.JAVA_HOME) >= minMajor) return env.JAVA_HOME;
+  const ok = homes.filter((h) => guessJavaMajor(h) >= minMajor).sort((a, b) => guessJavaMajor(a) - guessJavaMajor(b));
+  if (ok.length) return ok[0]; // paling dekat dengan syarat minimum = paling stabil
+  return homes.sort((a, b) => guessJavaMajor(b) - guessJavaMajor(a))[0];
+}
+
+/** Bangun environment untuk proses anak (REA, debian_exec): GHIDRA_INSTALL_DIR, JAVA_HOME, timeout, PATH, JADX. */
+function buildEnv() {
+  const env = { ...process.env, NO_COLOR: '1' };
+  const gdir = findGhidraDir(env);
+  if (gdir) env.GHIDRA_INSTALL_DIR = gdir;
+  const min = gdir ? Number(readProps(path.join(gdir, 'Ghidra', 'application.properties'))['application.java.min']) || 21 : 21;
+  const jh = pickJavaHome(env, min);
+  if (jh) env.JAVA_HOME = jh;
+  if (!env.REA_GHIDRA_STARTUP_TIMEOUT_MS) env.REA_GHIDRA_STARTUP_TIMEOUT_MS = '300000';
+  if (!env.REA_JADX_MCP_JAR) {
+    for (const c of ['/opt/tools/jadx/' + JADX_JAR_NAME, path.join(os.homedir(), '.local/share/rea/android', JADX_JAR_NAME)]) {
+      if (exists(c)) { env.REA_JADX_MCP_JAR = c; break; }
+    }
+  }
+  const parts = [env.JAVA_HOME ? path.join(env.JAVA_HOME, 'bin') : '', path.dirname(process.execPath), ...String(env.PATH || '').split(':'),
+    '/usr/local/sbin', '/usr/local/bin', '/usr/sbin', '/usr/bin', '/sbin', '/bin'].filter(Boolean);
+  env.PATH = [...new Set(parts)].join(':');
+  return env;
+}
+let ENV = buildEnv();
+const childEnv = () => ({ ...ENV });
+
 // ------------------------------------------------------------------ eksekusi shell
-function runShell(command, { cwd, timeoutMs = 90_000, maxOut = CFG.maxOut } = {}) {
+function runShell(command, { cwd, timeoutMs = 90_000, maxOut = CFG.maxOut, env, signal } = {}) {
   return new Promise((resolve) => {
     const shell = exists('/bin/bash') ? '/bin/bash' : '/bin/sh';
     const child = spawn(shell, ['-c', command], {
       cwd, detached: true, stdio: ['ignore', 'pipe', 'pipe'],
-      env: { ...process.env, TERM: 'dumb', LANG: process.env.LANG || 'C.UTF-8', DEBIAN_FRONTEND: 'noninteractive' },
+      env: { ...(env || childEnv()), TERM: 'dumb', LANG: process.env.LANG || 'C.UTF-8', DEBIAN_FRONTEND: 'noninteractive' },
     });
     let out = '';
     let truncated = false;
@@ -176,6 +258,12 @@ function runShell(command, { cwd, timeoutMs = 90_000, maxOut = CFG.maxOut } = {}
     child.stdout.on('data', onData);
     child.stderr.on('data', onData);
     const killTree = (sig) => { try { process.kill(-child.pid, sig); } catch { try { child.kill(sig); } catch { /* sudah mati */ } } };
+    if (signal) {
+      // Klien memutus/membatalkan → hentikan seluruh pohon proses agar tidak jadi yatim.
+      const onAbort = () => { killTree('SIGTERM'); setTimeout(() => killTree('SIGKILL'), 2000).unref(); };
+      if (signal.aborted) onAbort(); else signal.addEventListener('abort', onAbort, { once: true });
+      child.on('close', () => signal.removeEventListener('abort', onAbort));
+    }
     const timer = setTimeout(() => {
       timedOut = true;
       killTree('SIGTERM');
@@ -209,6 +297,8 @@ const LOCAL_TOOLS = [
         `Memori: ${Math.round(os.freemem() / 1048576)} MB bebas dari ${Math.round(os.totalmem() / 1048576)} MB · CPU: ${os.cpus().length} core`,
         `Penyimpanan HP: ${sd ? `TERSEDIA di ${sd}` : 'TIDAK ter-mount (jalankan debian_storage_check untuk solusi)'}`,
         `REA: ${rea.statusLine()}`,
+        `Java: ${ENV.JAVA_HOME || '(JAVA_HOME kosong)'} · Ghidra: ${ENV.GHIDRA_INSTALL_DIR || '(belum terpasang)'} · startup timeout ${ENV.REA_GHIDRA_STARTUP_TIMEOUT_MS} ms`,
+        `Tool mode: ${CFG.toolMode} · heartbeat ${CFG.heartbeatMs / 1000}s · panggil health_check untuk diagnosa lengkap`,
       ].join('\n'));
     },
   },
@@ -248,7 +338,7 @@ const LOCAL_TOOLS = [
       cwd: S('Folder kerja, opsional'),
       timeout: S('Batas waktu detik (default 90, maks 1800)'),
     }, ['command']),
-    run: async (a) => {
+    run: async (a, _session, signal) => {
       const command = String(a.command ?? '').trim();
       if (!command) return fail('command kosong');
       if (/(^|[;&|\s])rm\s+(-\S+\s+)*(\/|\/\*|~\/?|\/sdcard\/?|\/storage\/emulated\/0\/?)(\s|$|;|&|\|)/i.test(command) || /\bmkfs\b|:\(\)\s*\{/.test(command)) {
@@ -257,7 +347,7 @@ const LOCAL_TOOLS = [
       const cwd = resolvePath(a.cwd || CFG.root);
       if (!exists(cwd)) return fail(`Folder kerja tidak ada. ${explain(cwd)}`);
       const timeoutMs = Math.min(Math.max(Number(a.timeout) || 90, 5), 1800) * 1000;
-      const r = await runShell(command, { cwd, timeoutMs });
+      const r = await runShell(command, { cwd, timeoutMs, signal });
       const status = r.timedOut ? `DIHENTIKAN (melewati ${timeoutMs / 1000}s)` : `kode keluar ${r.code}`;
       const body = `$ ${command}\n[${status}] cwd=${cwd}\n\n${r.out || '(tanpa keluaran)'}`;
       return r.code === 0 && !r.timedOut ? text(body) : fail(body);
@@ -481,6 +571,38 @@ const LOCAL_TOOLS = [
     },
   },
   {
+    name: 'health_check',
+    description: 'Diagnosa kesehatan: (1) Node & REA (morluto/rea), (2) Java JDK, (3) Ghidra + binary decompiler native ARM64 (Ghidra/Features/Decompiler/os/linux_arm_64/decompile), JADX, dan variabel lingkungan. Panggil bila tool REA/Ghidra error atau timeout.',
+    inputSchema: schema({ deep: S('true = jalankan juga `rea doctor --provider ghidra` (lebih lambat, ±1 menit)') }),
+    annotations: { readOnlyHint: true },
+    run: async (a) => text(renderDoctor(await runDoctor({ deep: a.deep === true || a.deep === 'true' }))),
+  },
+  {
+    name: 'doctor',
+    description: 'Alias health_check: status Bridge, Node, REA, Java, Ghidra, decompiler native, dan JADX dengan saran perbaikan.',
+    inputSchema: schema({ deep: S('true = sertakan `rea doctor --provider ghidra`') }),
+    annotations: { readOnlyHint: true },
+    run: async (a) => text(renderDoctor(await runDoctor({ deep: a.deep === true || a.deep === 'true' }))),
+  },
+  {
+    name: 'rea_restart',
+    description: 'PEMBERSIHAN darurat: hentikan proses REA (melepas semua sesi binary & JVM Ghidra yang nyangkut, membebaskan RAM). Dipakai bila close_binary gagal/menggantung. REA akan start otomatis lagi pada panggilan berikutnya; setelah itu open_binary ulang.',
+    inputSchema: schema({ kill_orphans: S('true = bunuh juga proses java/Ghidra yatim (pkill -f GHIDRA_INSTALL_DIR)') }),
+    run: async (a) => {
+      const was = rea.statusLine();
+      rea.stop();
+      let extra = '';
+      if (a.kill_orphans === true || a.kill_orphans === 'true') {
+        const gd = ENV.GHIDRA_INSTALL_DIR;
+        if (gd) {
+          const r = await runShell(`pkill -f ${JSON.stringify(gd)} ; sleep 1 ; pgrep -fc ${JSON.stringify(gd)} || true`, { timeoutMs: 20_000 });
+          extra = `\nProses Ghidra yatim tersisa: ${r.out.trim().split('\n').pop() || '0'}`;
+        }
+      }
+      return text(`REA dihentikan (sebelumnya: ${was}). Sesi binary lama hilang; panggil open_binary lagi.${extra}`);
+    },
+  },
+  {
     name: 'rea_status',
     description: 'Status server REA di balik bridge: berjalan/tidak, jumlah tool, error terakhir dan cara memperbaiki.',
     inputSchema: schema(),
@@ -502,6 +624,182 @@ function hexdump(buf, base = 0, max = 256) {
     rows.push(`${(base + i).toString(16).padStart(8, '0')}  ${hex}  |${asc}|`);
   }
   return rows.join('\n');
+}
+
+// ------------------------------------------------------------------ diagnosa (doctor)
+function nodeOk(v) {
+  const [M, m, p] = String(v).split('.').map(Number);
+  if (M === 22) return m > 23 || (m === 23 && p >= 4);
+  if (M === 24) return m > 22 || (m === 22 && p >= 1);
+  if (M === 26) return m > 12 || (m === 12 && p >= 1);
+  return M > 26;
+}
+
+async function javaInfo(home) {
+  const bin = home ? path.join(home, 'bin', 'java') : 'java';
+  const r = await runShell(`"${bin}" -version 2>&1`, { timeoutMs: 25_000, cwd: CFG.root });
+  const m = r.out.match(/version "([^"]+)"/);
+  if (!m) return { ok: false, out: r.out };
+  const raw = m[1];
+  const major = raw.startsWith('1.') ? Number(raw.split('.')[1]) : Number(raw.split(/[.\-+_]/)[0]);
+  return { ok: true, raw, major, javac: home ? exists(path.join(home, 'bin', 'javac')) : true };
+}
+
+/** Baca header ELF: {ok, machine}. */
+function elfMachine(file) {
+  try {
+    const fd = fs.openSync(file, 'r');
+    try {
+      const b = Buffer.alloc(20);
+      fs.readSync(fd, b, 0, 20, 0);
+      if (b[0] !== 0x7f || b[1] !== 0x45 || b[2] !== 0x4c || b[3] !== 0x46) return { ok: false, why: 'bukan file ELF' };
+      return { ok: true, machine: b.readUInt16LE(18) };
+    } finally { fs.closeSync(fd); }
+  } catch (e) { return { ok: false, why: e.code || e.message }; }
+}
+
+async function runDoctor({ deep = false } = {}) {
+  ENV = buildEnv();
+  const env = ENV;
+  const checks = [];
+  const fix = [];
+  const add = (id, label, status, detail = '') => checks.push({ id, label, status, detail });
+
+  add('bridge', 'Nexus Bridge', 'ok',
+    `v${VERSION} · PID ${process.pid} · uptime ${Math.round((Date.now() - START) / 1000)}s · ${HOST_ARCH} · heartbeat ${CFG.heartbeatMs / 1000}s · tool mode ${CFG.toolMode}`);
+
+  // (1) Node & REA
+  const nv = process.versions.node;
+  if (nodeOk(nv)) add('node', `Node.js ${nv}`, 'ok', 'Memenuhi syarat REA (22.23.4+, 24.22.1+, atau 26.12.1+)');
+  else {
+    add('node', `Node.js ${nv}`, 'error', 'REA butuh Node 22.23.4+ / 24.22.1+ / 26.12.1+');
+    fix.push('nvm install 22 && nvm alias default 22  (lalu: nexus-bridge.sh restart)');
+  }
+  const reaBase = CFG.reaCmd.replace(/\s+mcp\s*$/, '');
+  if (!CFG.reaEnabled) {
+    add('rea', 'REA (morluto/rea)', 'warn', 'Dinonaktifkan (--no-rea): hanya tool debian_* yang aktif');
+  } else {
+    const v = await runShell(`${reaBase} --version 2>&1 | tail -n 3`, { timeoutMs: 60_000, cwd: CFG.root });
+    const ver = (v.out.match(/\d+\.\d+\.\d+[\w.+-]*/) || [])[0];
+    if (ver) add('rea', `REA ${ver}`, 'ok', `${CFG.reaCmd} · ${rea.statusLine()}`);
+    else {
+      add('rea', 'REA (morluto/rea)', 'error', `Perintah "${reaBase}" gagal: ${(v.timedOut ? 'timeout' : v.out).slice(-200) || 'tidak ditemukan'}`);
+      fix.push('npm install -g rea-agents   (atau jalankan dengan REA_CMD="npx -y rea-agents mcp")');
+    }
+  }
+
+  // (2) Java & (3) Ghidra
+  const gdir = findGhidraDir(env);
+  const props = gdir ? readProps(path.join(gdir, 'Ghidra', 'application.properties')) : {};
+  const need = Number(props['application.java.min']) || 21;
+  const ji = await javaInfo(env.JAVA_HOME || '');
+  if (!ji.ok) {
+    add('java', 'Java JDK', 'error', `java tidak bisa dijalankan (JAVA_HOME=${env.JAVA_HOME || '(kosong)'}): ${String(ji.out).slice(0, 160)}`);
+    fix.push('apt-get install -y openjdk-21-jdk   (Ghidra 12.2 butuh JDK 25 → jalankan ulang install.sh)');
+  } else if (!ji.javac) {
+    add('java', `Java ${ji.raw}`, 'warn', `JAVA_HOME=${env.JAVA_HOME} hanya JRE (tanpa javac). REA/Ghidra butuh JDK penuh.`);
+    fix.push('Pasang JDK penuh (openjdk-XX-jdk, bukan -jre) lalu jalankan ulang install.sh');
+  } else if (ji.major < need) {
+    add('java', `Java ${ji.raw}`, 'error', `JDK ${ji.major} lebih lama dari syarat Ghidra ${props['application.version'] || ''} (JDK ${need}+). JAVA_HOME=${env.JAVA_HOME}`);
+    fix.push(`Pasang JDK ${need}+ (install.sh mengunduh Temurin ${need}) lalu set JAVA_HOME ke folder itu di ~/nexus-bridge/nexus-bridge.env`);
+  } else {
+    add('java', `Java ${ji.raw}`, 'ok', `JDK penuh · JAVA_HOME=${env.JAVA_HOME || '(PATH)'}`);
+  }
+
+  if (!gdir) {
+    add('ghidra', 'Ghidra', 'error', 'GHIDRA_INSTALL_DIR tidak ditemukan (diharapkan /opt/tools/ghidra)');
+    add('decompiler', `Decompiler native ${GHIDRA_PLATFORM}`, 'error', 'Menunggu Ghidra terpasang');
+    fix.push('Jalankan ulang install.sh (mengunduh Ghidra ke /opt/tools/ghidra dan compile decompiler native)');
+  } else {
+    const ver = props['application.version'] || '?';
+    const [maj, min] = ver.split('.').map(Number);
+    const verOk = maj > 12 || (maj === 12 && min >= 2);
+    add('ghidra', `Ghidra ${ver}`, verOk ? 'ok' : 'error',
+      `${gdir} · startup timeout ${env.REA_GHIDRA_STARTUP_TIMEOUT_MS} ms${verOk ? '' : ' · REA membutuhkan Ghidra 12.2+'}`);
+    if (!verOk) fix.push('Pasang Ghidra 12.2+ (jalankan ulang install.sh)');
+    const rel = path.join('Ghidra', 'Features', 'Decompiler');
+    const cands = [path.join(gdir, rel, 'os', GHIDRA_PLATFORM, 'decompile'), path.join(gdir, rel, 'build', 'os', GHIDRA_PLATFORM, 'decompile')];
+    const found = cands.find((c) => exists(c));
+    if (!found) {
+      add('decompiler', `Decompiler native ${GHIDRA_PLATFORM}`, 'error', `Tidak ada: ${cands[0]} (maupun build/os)`);
+      fix.push(`cd ${gdir}/support/gradle && ./gradlew buildNatives   (butuh build-essential, JDK ${need}+, internet)`);
+    } else {
+      const el = elfMachine(found);
+      let exec = true; try { fs.accessSync(found, fs.constants.X_OK); } catch { exec = false; }
+      if (!el.ok) add('decompiler', `Decompiler native ${GHIDRA_PLATFORM}`, 'error', `${found}: ${el.why}`);
+      else if (el.machine !== ELF_MACHINE) add('decompiler', `Decompiler native ${GHIDRA_PLATFORM}`, 'error', `${found} dibangun untuk arsitektur lain (e_machine=${el.machine}), host ${HOST_ARCH}. Jalankan buildNatives.`);
+      else if (!exec) add('decompiler', `Decompiler native ${GHIDRA_PLATFORM}`, 'error', `${found} tidak executable (chmod +x)`);
+      else add('decompiler', `Decompiler native ${GHIDRA_PLATFORM}`, 'ok', `${found} (ELF ${HOST_ARCH}, native — tanpa emulasi)`);
+      if (!el.ok || el.machine !== ELF_MACHINE) fix.push(`cd ${gdir}/support/gradle && ./gradlew buildNatives`);
+    }
+  }
+
+  // JADX (APK/DEX)
+  if (env.REA_JADX_MCP_JAR && exists(env.REA_JADX_MCP_JAR)) add('jadx', 'JADX headless MCP (APK/DEX)', 'ok', env.REA_JADX_MCP_JAR);
+  else {
+    add('jadx', 'JADX headless MCP (APK/DEX)', 'warn', 'REA_JADX_MCP_JAR belum diset: analisis manifest/DEX APK tidak tersedia, dekompilasi .so tetap jalan');
+    fix.push(`Unduh ${JADX_JAR_NAME} ke /opt/tools/jadx lalu set REA_JADX_MCP_JAR (install.sh melakukannya otomatis)`);
+  }
+
+  if (deep && CFG.reaEnabled) {
+    const r = await runShell(`${reaBase} doctor --provider ghidra --json 2>&1 | head -c 4000`, { timeoutMs: 150_000, cwd: CFG.root });
+    add('rea_deep', 'rea doctor --provider ghidra', r.timedOut ? 'warn' : 'ok', r.out.slice(0, 3000) || '(tanpa keluaran)');
+  }
+
+  const sd = sdRoot();
+  add('storage', 'Penyimpanan HP (/sdcard)', sd ? 'ok' : 'warn', sd ? `ter-mount di ${sd}` : 'tidak ter-mount (proot-distro login debian --bind /sdcard:/sdcard)');
+
+  return {
+    ok: !checks.some((c) => c.status === 'error'),
+    version: VERSION,
+    arch: HOST_ARCH,
+    checks,
+    fix: [...new Set(fix)],
+    env: {
+      GHIDRA_INSTALL_DIR: env.GHIDRA_INSTALL_DIR || null,
+      JAVA_HOME: env.JAVA_HOME || null,
+      REA_GHIDRA_STARTUP_TIMEOUT_MS: env.REA_GHIDRA_STARTUP_TIMEOUT_MS,
+      REA_JADX_MCP_JAR: env.REA_JADX_MCP_JAR || null,
+      PATH: String(env.PATH || '').split(':').slice(0, 6).join(':'),
+    },
+    generatedAt: new Date().toISOString(),
+  };
+}
+
+function renderDoctor(d) {
+  const tag = { ok: '[OK]   ', warn: '[WARN] ', error: '[ERROR]' };
+  const lines = [`Nexus Bridge ${d.version} — ${d.ok ? 'SEMUA KOMPONEN WAJIB SIAP' : 'ADA MASALAH'}`, ''];
+  for (const c of d.checks) lines.push(`${tag[c.status] || '[?]'} ${c.label}${c.detail ? ` — ${c.detail}` : ''}`);
+  lines.push('', 'Lingkungan:', ...Object.entries(d.env).map(([k, v]) => `  ${k}=${v ?? '(kosong)'}`));
+  if (d.fix.length) lines.push('', 'Perbaikan:', ...d.fix.map((f) => `  → ${f}`));
+  return lines.join('\n');
+}
+
+// ------------------------------------------------------------------ Tool Mode (compact / full) & anotasi
+/** Tool RE esensial (cermin dari ReaToolSets.ESSENTIAL di aplikasi). Dipakai saat REA_TOOL_MODE=compact. */
+const ESSENTIAL_RE = new Set([
+  'binary_session', 'open_binary', 'close_binary', 'reset_investigation', 'inspect_analysis_settings', 'update_analysis_settings',
+  'binary_overview', 'inspect_artifact', 'extract_artifact', 'inspect_binary_layout', 'inspect_native_exports', 'inspect_elf_dependencies',
+  'inspect_binary_hardening', 'identify_native_toolchain', 'inspect_file_strings', 'inspect_byte_entropy', 'inspect_native_load_image',
+  'list_procedures', 'list_names', 'list_segments', 'list_strings', 'list_architectures', 'search_procedures', 'search_strings',
+  'search_bytes', 'search_instructions', 'procedure_info', 'procedure_address', 'procedure_assembly', 'procedure_pseudo_code',
+  'procedure_callers', 'procedure_callees', 'procedure_references', 'resolve_containing_procedure', 'read_function_instructions',
+  'read_bytes', 'address_to_file_offset', 'address_name', 'inspect_address_context', 'analyze_function', 'batch_decompile',
+  'decompile_all', 'get_call_graph', 'trace_call_path', 'xrefs', 'find_xrefs_to_name', 'inspect_native_instruction',
+  'resolve_native_call_targets', 'inspect_native_api', 'inspect_with_objdump', 'inspect_native_data_type',
+  'inspect_android_package', 'search_android_classes', 'inspect_android_class', 'inspect_android_method', 'trace_android_references',
+  'inspect_android_jni_bindings', 'inspect_apk_signature', 'decode_android_resources', 'project_android_application_graph',
+  'identify_flutter_build', 'inspect_dart_aot', 'guided_workflows', 'search_guidance', 'read_guidance_section', 'get_evidence_bundle',
+  'list_unknowns', 'record_unknown',
+]);
+const RO_RE = /^(inspect_|list_|search_|procedure_|read_|get_|resolve_|identify_|decode_|demangle_|compare_|cluster_|match_|verify_|find_|binary_|analyze_|batch_decompile|decompile_all|trace_|xrefs|address_|current_|next_address|prev_address|goto_address|open_binary|close_binary|guided_workflows|project_)/;
+const RUNTIME_RE = /(native_ui|native_values|native_calls|frida|gdb|rizin_debug|adb_(install|uninstall|push|start|stop))/;
+
+/** REA tidak memberi readOnlyHint; tandai tool analisis statis agar klien tidak meminta persetujuan tiap panggilan. */
+function annotateRea(t) {
+  const ro = RO_RE.test(t.name) && !RUNTIME_RE.test(t.name);
+  // REA mengirim readOnlyHint:false untuk hampir semua tool, jadi analisis statis ditimpa menjadi true.
+  return { ...t, annotations: { ...(t.annotations || {}), readOnlyHint: ro || t.annotations?.readOnlyHint === true } };
 }
 
 // ------------------------------------------------------------------ REA (stdio MCP)
@@ -554,7 +852,9 @@ class ReaProxy {
     if (this.starting) return this.starting;
     this.starting = (async () => {
       this.lastError = ''; this.stderrTail = ''; this.buf = ''; this.tools = null;
-      const child = spawn(CFG.reaCmd, { shell: true, detached: true, stdio: ['pipe', 'pipe', 'pipe'], cwd: CFG.root, env: { ...process.env, NO_COLOR: '1' } });
+      ENV = buildEnv(); // GHIDRA_INSTALL_DIR, JAVA_HOME, REA_GHIDRA_STARTUP_TIMEOUT_MS, PATH, REA_JADX_MCP_JAR diteruskan ke REA
+      const child = spawn(CFG.reaCmd, { shell: true, detached: true, stdio: ['pipe', 'pipe', 'pipe'], cwd: CFG.root, env: childEnv() });
+      log(`menjalankan REA: ${CFG.reaCmd} · JAVA_HOME=${ENV.JAVA_HOME || '-'} · GHIDRA_INSTALL_DIR=${ENV.GHIDRA_INSTALL_DIR || '-'} · startup ${ENV.REA_GHIDRA_STARTUP_TIMEOUT_MS}ms`);
       this.child = child;
       child.stdout.on('data', (d) => this.onData(d));
       child.stderr.on('data', (d) => { this.stderrTail = (this.stderrTail + d.toString()).slice(-4000); });
@@ -597,14 +897,18 @@ class ReaProxy {
     }
   }
   send(obj) { try { this.child?.stdin.write(JSON.stringify(obj) + '\n'); } catch { /* proses mati */ } }
+  /** Kirim permintaan JSON-RPC ke REA. Promise yang dikembalikan punya properti `.id` (untuk notifications/cancelled). */
   request(method, params, timeoutMs = CFG.reaTimeoutMs) {
-    return new Promise((resolve, reject) => {
+    let id = 0;
+    const p = new Promise((resolve, reject) => {
       if (!this.child) return reject(new Error(this.lastError || 'REA tidak berjalan'));
-      const id = this.nextId++;
+      id = this.nextId++;
       const timer = setTimeout(() => { this.pending.delete(id); reject(new Error(`REA tidak merespons '${method}' dalam ${Math.round(timeoutMs / 1000)} dtk`)); }, timeoutMs);
       this.pending.set(id, { resolve, reject, timer });
       this.send({ jsonrpc: '2.0', id, method, params });
     });
+    p.id = id;
+    return p;
   }
   async ensureTools() {
     if (!CFG.reaEnabled) return [];
@@ -617,24 +921,45 @@ class ReaProxy {
     } while (cursor && pages < 20);
     this.tools = all; return all;
   }
-  async call(name, args) {
+  /** Panggil tool REA. [signal] dibatalkan bila klien memutus koneksi / mengirim notifications/cancelled. */
+  async call(name, args, signal) {
     await this.start(); this.touch();
-    try { return await this.request('tools/call', { name, arguments: args || {} }); } finally { this.touch(); }
+    const p = this.request('tools/call', { name, arguments: args || {} });
+    const onAbort = () => {
+      log(`membatalkan ${name} (id ${p.id}): klien memutus/membatalkan`);
+      this.send({ jsonrpc: '2.0', method: 'notifications/cancelled', params: { requestId: p.id, reason: 'dibatalkan oleh klien' } });
+      // Bila REA tidak menjawab pembatalan dalam 20 dtk, lepaskan permintaan agar tidak menggantung.
+      setTimeout(() => {
+        const pend = this.pending.get(p.id);
+        if (pend) { clearTimeout(pend.timer); this.pending.delete(p.id); pend.reject(new Error('dibatalkan')); }
+      }, 20_000).unref();
+    };
+    if (signal) { if (signal.aborted) onAbort(); else signal.addEventListener('abort', onAbort, { once: true }); }
+    try { return await p; } finally { signal?.removeEventListener('abort', onAbort); this.touch(); }
   }
 }
 const rea = new ReaProxy();
 
 // ------------------------------------------------------------------ MCP handler
-async function listAllTools() {
+async function listAllTools(mode = CFG.toolMode) {
   const local = LOCAL_TOOLS.map(({ name, description, inputSchema, annotations }) => ({ name, description, inputSchema, ...(annotations ? { annotations } : {}) }));
   let remote = [];
   if (CFG.reaEnabled) {
-    try { remote = (await rea.ensureTools()).filter((t) => !LOCAL_BY_NAME.has(t.name)); } catch (e) { log('REA tidak tersedia:', e.message); }
+    try { remote = (await rea.ensureTools()).filter((t) => !LOCAL_BY_NAME.has(t.name)).map(annotateRea); } catch (e) { log('REA tidak tersedia:', e.message); }
   }
+  if (mode === 'compact') remote = remote.filter((t) => ESSENTIAL_RE.has(t.name));
   return [...remote, ...local];
 }
 
-async function handleRpc(msg, session) {
+/** Permintaan yang sedang berjalan, untuk notifications/cancelled: kunci `${sessionId}|${requestId}`. */
+const INFLIGHT = new Map();
+function cancelInflight(session, requestId) {
+  const key = `${session?.id || ''}|${requestId}`;
+  const ac = INFLIGHT.get(key);
+  if (ac) { log(`permintaan ${key} dibatalkan klien`); ac.abort(); INFLIGHT.delete(key); }
+}
+
+async function handleRpc(msg, session, ctx = {}) {
   const { id, method, params } = msg;
   const ok = (result) => ({ jsonrpc: '2.0', id, result });
   const err = (code, message) => ({ jsonrpc: '2.0', id, error: { code, message } });
@@ -643,22 +968,25 @@ async function handleRpc(msg, session) {
       case 'initialize':
         return ok({
           protocolVersion: PROTOCOL,
-          capabilities: { tools: { listChanged: false } },
+          capabilities: { tools: { listChanged: false }, logging: {} },
           serverInfo: { name: 'nexus-bridge', version: VERSION },
-          instructions: 'Tool REA asli + tool debian_* (exec, file, grep, hexdump) yang berjalan di Debian. Mulai dari debian_info / debian_storage_check bila ragu.',
+          instructions: 'Tool REA asli (+ Ghidra) dan tool debian_* (exec, file, grep, hexdump) yang berjalan di Debian. Analisis berat bisa 1–4 menit: tunggu hasilnya (server mengirim ping SSE tiap 15 dtk). Mulai dari health_check / debian_info bila ragu; bila sesi nyangkut: close_binary, lalu rea_restart.',
         });
       case 'ping': return ok({});
-      case 'tools/list': return ok({ tools: await listAllTools() });
+      case 'tools/list': return ok({ tools: await listAllTools(ctx.mode || CFG.toolMode) });
       case 'tools/call': {
         const name = params?.name; const args = params?.arguments || {};
         const local = LOCAL_BY_NAME.get(name);
         if (local) {
-          try { return ok(await local.run(args, session)); } catch (e) { return ok(fail(`Error di ${name}: ${e.message}`)); }
+          try { return ok(await local.run(args, session, ctx.signal)); } catch (e) { return ok(fail(`Error di ${name}: ${e.message}`)); }
         }
         if (!CFG.reaEnabled) return err(-32602, `Tool tidak dikenal: ${name}`);
-        try { return ok(await rea.call(name, args)); } catch (e) {
+        try { return ok(await rea.call(name, args, ctx.signal)); } catch (e) {
           if (e.rpc) return err(e.rpc.code ?? -32000, e.rpc.message);
-          return ok(fail(`REA gagal: ${e.message}\n\n${rea.statusReport()}`));
+          const lost = !rea.running();
+          return ok(fail(`REA gagal: ${e.message}\n\n${rea.statusReport()}\n\n` +
+            (lost ? 'REA berhenti/crash: semua sesi binary hilang. Panggil health_check, lalu open_binary lagi.'
+              : 'Sesi mungkin nyangkut: panggil close_binary; bila tetap gagal panggil rea_restart (kill_orphans=true), lalu open_binary lagi.')));
         }
       }
       case 'resources/list': return ok({ resources: [] });
@@ -722,14 +1050,30 @@ const server = http.createServer(async (req, res) => {
         ok: true, name: 'nexus-bridge', version: VERSION, uptimeSec: Math.round((Date.now() - START) / 1000),
         mcp: `http://${CFG.host}:${CFG.port}${CFG.mcpPath}`, sessions: sessions.size,
         rea: { enabled: CFG.reaEnabled, running: rea.running(), tools: rea.tools ? rea.tools.length : null, lastError: rea.lastError || null },
-        storage: sdRoot(), tokenRequired: !!CFG.token,
+        storage: sdRoot(), tokenRequired: !!CFG.token, toolMode: CFG.toolMode, heartbeatMs: CFG.heartbeatMs,
+        java: ENV.JAVA_HOME || null, ghidra: ENV.GHIDRA_INSTALL_DIR || null, doctor: `http://${CFG.host}:${CFG.port}/doctor`,
       });
     }
 
-    if (url.pathname !== CFG.mcpPath) return send(404, { error: 'Not found', hint: `Endpoint MCP: ${CFG.mcpPath}` });
+    if (url.pathname === '/doctor') {
+      if (!authorized(req)) return send(401, { error: 'Unauthorized: kirim header Authorization: Bearer <token>' }, { 'WWW-Authenticate': 'Bearer' });
+      return send(200, await runDoctor({ deep: url.searchParams.get('deep') === '1' }));
+    }
+
+    if (url.pathname !== CFG.mcpPath) return send(404, { error: 'Not found', hint: `Endpoint MCP: ${CFG.mcpPath}, kesehatan: /healthz, diagnosa: /doctor` });
     if (!authorized(req)) return send(401, { error: 'Unauthorized: kirim header Authorization: Bearer <token>' }, { 'WWW-Authenticate': 'Bearer' });
 
-    if (req.method === 'GET') return send(405, { error: 'Gunakan POST (Streamable HTTP tanpa stream server→klien)' }, { Allow: 'POST, DELETE, OPTIONS' });
+    if (req.method === 'GET') {
+      // Stream server→klien opsional (spesifikasi Streamable HTTP): tidak ada pesan dari server, hanya ping keep-alive.
+      if (!String(req.headers.accept || '').includes('text/event-stream')) {
+        return send(405, { error: 'GET /mcp butuh header Accept: text/event-stream; gunakan POST untuk JSON-RPC' }, { Allow: 'POST, DELETE, OPTIONS' });
+      }
+      res.writeHead(200, { 'Content-Type': 'text/event-stream; charset=utf-8', 'Cache-Control': 'no-cache, no-transform', Connection: 'keep-alive', 'X-Accel-Buffering': 'no', ...cors });
+      res.write(': nexus-bridge stream open\n\n');
+      const hb = setInterval(() => { try { res.write(`: ping ${Date.now()}\n\n`); } catch { /* ditutup */ } }, CFG.heartbeatMs);
+      res.on('close', () => clearInterval(hb));
+      return;
+    }
     if (req.method === 'DELETE') {
       const sid = req.headers['mcp-session-id']; if (sid) sessions.delete(String(sid));
       res.writeHead(200, cors); return res.end();
@@ -752,10 +1096,41 @@ const server = http.createServer(async (req, res) => {
     } else session = { id: '', last: Date.now() };
 
     const calls = msgs.filter((m) => m && typeof m === 'object');
+    for (const m of calls) {
+      if (m.method === 'notifications/cancelled' && m.params && m.params.requestId !== undefined) cancelInflight(session, m.params.requestId);
+    }
     const requests = calls.filter((m) => m.method && m.id !== undefined);
     if (requests.length === 0) { res.writeHead(202, { ...cors, ...extra }); return res.end(); } // notifikasi / respons
 
-    const results = await Promise.all(requests.map((m) => handleRpc(m, session)));
+    const hdrMode = String(req.headers['x-nexus-tool-mode'] || '').toLowerCase();
+    const mode = hdrMode === 'compact' || hdrMode === 'full' ? hdrMode : CFG.toolMode;
+    const ac = new AbortController();
+    const keys = requests.map((m) => `${session?.id || ''}|${m.id}`);
+    keys.forEach((k) => INFLIGHT.set(k, ac));
+    const cleanup = () => keys.forEach((k) => { if (INFLIGHT.get(k) === ac) INFLIGHT.delete(k); });
+    const wantsSse = String(req.headers.accept || '').includes('text/event-stream');
+    const longRunning = requests.some((m) => m.method === 'tools/call' || m.method === 'tools/list');
+
+    if (wantsSse && longRunning) {
+      // Respons SSE + heartbeat tiap 15 dtk: koneksi tidak pernah idle selama REA/Ghidra bekerja (1–4 menit).
+      res.writeHead(200, { 'Content-Type': 'text/event-stream; charset=utf-8', 'Cache-Control': 'no-cache, no-transform', Connection: 'keep-alive', 'X-Accel-Buffering': 'no', ...cors, ...extra });
+      res.write(': nexus-bridge stream open\n\n');
+      const t0 = Date.now();
+      const hb = setInterval(() => { try { res.write(`: ping ${Math.round((Date.now() - t0) / 1000)}s\n\n`); } catch { /* ditutup */ } }, CFG.heartbeatMs);
+      res.on('close', () => { clearInterval(hb); if (!res.writableEnded) ac.abort(); cleanup(); });
+      let results;
+      try {
+        results = await Promise.all(requests.map((m) => handleRpc(m, session, { signal: ac.signal, mode })));
+      } finally { clearInterval(hb); cleanup(); }
+      if (res.writableEnded || res.destroyed) return;
+      for (const r of results) res.write(`event: message\ndata: ${JSON.stringify(r)}\n\n`);
+      return res.end();
+    }
+
+    // Klien tanpa dukungan SSE: JSON biasa. Batalkan pekerjaan bila klien memutus koneksi.
+    res.on('close', () => { if (!res.writableEnded) ac.abort(); cleanup(); });
+    const results = await Promise.all(requests.map((m) => handleRpc(m, session, { signal: ac.signal, mode })));
+    cleanup();
     return send(200, Array.isArray(body) ? results : results[0], extra);
   } catch (e) {
     log('error:', e.message);
@@ -765,6 +1140,8 @@ const server = http.createServer(async (req, res) => {
 });
 
 server.requestTimeout = 0; // tool REA bisa memakan waktu lama
+server.timeout = 0;
+server.on('connection', (sock) => { sock.setKeepAlive(true, 30_000); sock.setNoDelay(true); });
 server.headersTimeout = 30_000;
 server.keepAliveTimeout = 65_000;
 
@@ -788,5 +1165,6 @@ server.listen(CFG.port, CFG.host, () => {
   log(`siap · MCP  : http://${CFG.host}:${CFG.port}${CFG.mcpPath}`);
   log(`       health: http://${CFG.host}:${CFG.port}/healthz · CORS: ${CFG.cors} · token: ${CFG.token ? 'ya' : 'tidak'}`);
   log(`       REA   : ${CFG.reaEnabled ? `"${CFG.reaCmd}" (lazy, idle ${CFG.reaIdleMs / 1000}s)` : 'nonaktif'} · penyimpanan HP: ${sdRoot() || 'tidak ter-mount'}`);
+  log(`       Java  : ${ENV.JAVA_HOME || '(kosong)'} · Ghidra: ${ENV.GHIDRA_INSTALL_DIR || '(belum terpasang)'} · startup ${ENV.REA_GHIDRA_STARTUP_TIMEOUT_MS}ms · heartbeat ${CFG.heartbeatMs / 1000}s · tool mode ${CFG.toolMode}`);
   if (CFG.host !== '127.0.0.1' && CFG.host !== 'localhost' && !CFG.token) log('PERINGATAN: bridge terbuka di jaringan tanpa token. Setel BRIDGE_TOKEN.');
 });
